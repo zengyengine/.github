@@ -1,0 +1,50 @@
+name: Extract package source snapshot
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    if: github.ref == 'refs/heads/refac/package-extraction'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import the pinned migration source
+        shell: bash
+        env:
+          DESTINATION: ${{ github.repository }}
+          SOURCE_COMMIT: ce91dd47df324d1473b162c1a1e735379fe900c6
+        run: |
+          set -euo pipefail
+          case "$DESTINATION" in
+            zengyengine/character) source_dir=packages/character ;;
+            zengyengine/navigation) source_dir=packages/navigation ;;
+            zengyengine/physics-jolt) source_dir=packages/physics/jolt ;;
+            zengyengine/scripting-python) source_dir=packages/scripting/python ;;
+            zengyengine/ui-markup) source_dir=packages/ui/markup ;;
+            zengyengine/remote) source_dir=packages/remote ;;
+            *) echo "Unexpected package repository: $DESTINATION" >&2; exit 1 ;;
+          esac
+          test ! -e src || { echo 'Source already imported; refusing to overwrite.' >&2; exit 1; }
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git -C "$work" init -q
+          git -C "$work" fetch --depth=1 https://github.com/fhorray/zengy.git "$SOURCE_COMMIT"
+          test "$(git -C "$work" rev-parse FETCH_HEAD)" = "$SOURCE_COMMIT"
+          git -C "$work" archive "FETCH_HEAD:$source_dir" | tar -xf -
+          git -C "$work" show FETCH_HEAD:LICENSE > LICENSE
+          cat >> README.md <<'EOF'
+
+          ## Migration status
+
+          This is a source snapshot from the engine migration branch, not an independent package release. Standalone dependency wiring and compatibility tests must be completed before publishing.
+          EOF
+          printf '%s\n' '.zig-cache/' 'zig-out/' 'zig-pkg/' '.deps/' '.zengy/' '__pycache__/' '*.pyc' > .gitignore
+          git add -A
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "refactor: import package sources from $SOURCE_COMMIT"
+          git push origin HEAD:refs/heads/refac/package-extraction
