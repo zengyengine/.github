@@ -1,0 +1,66 @@
+name: Validate package against independent SDK
+on:
+  workflow_call:
+    inputs:
+      sdk-commit:
+        type: string
+        required: true
+      character-commit:
+        type: string
+        default: ''
+permissions:
+  contents: write
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/refac/independent-sdk'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Resolve candidate dependencies
+        env:
+          SDK_COMMIT: ${{ inputs.sdk-commit }}
+          CHARACTER_COMMIT: ${{ inputs.character-commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SDK_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          zig fetch --save=zengy "https://github.com/zengyengine/zengy/archive/$SDK_COMMIT.tar.gz"
+          if [ -n "$CHARACTER_COMMIT" ]; then
+            [[ "$CHARACTER_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+            zig fetch --save=character "https://github.com/zengyengine/character/archive/$CHARACTER_COMMIT.tar.gz"
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          s = p.read_text()
+          for name in ("zengy", "character"):
+              pattern = rf"(\.{name}\s*=\s*\.\{{)([^}}]*)(\}})"
+              def ensure_lazy(match):
+                  body = match[2]
+                  if ".lazy" not in body:
+                      body = body.rstrip() + "\n            .lazy = true,\n        "
+                  return match[1] + body + match[3]
+              s = re.sub(pattern, ensure_lazy, s)
+          assert "github.com/fhorray/zengy" not in s
+          p.write_text(s)
+          PY
+          zig fmt build.zig build.zig.zon
+          git diff --check
+      - name: Test release candidate
+        run: |
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build test -Doptimize=Debug --summary all
+      - name: Record validated SDK pins
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add build.zig build.zig.zon
+          if ! git diff --cached --quiet; then
+            git commit -m "build: validate package against independent Zengy SDK"
+            git push origin HEAD:refs/heads/refac/independent-sdk
+          fi
