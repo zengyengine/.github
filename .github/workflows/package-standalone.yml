@@ -1,0 +1,125 @@
+name: Prepare standalone package build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/refac/package-extraction'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Generate standalone build and resolve SDK pin
+        shell: bash
+        env:
+          PACKAGE_REPOSITORY: ${{ github.repository }}
+          SDK_COMMIT: c8c3196e56936c32d9dcccb207420bc4074a95e3
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import subprocess
+          import tempfile
+
+          package = os.environ["PACKAGE_REPOSITORY"].split("/")[-1]
+          configs = {
+              "character": ("character", "src/root.zig", "tests/character_tests.zig",
+                  ["engine", "scene", "animation"], ["engine", "scene", "animation"]),
+              "ui-markup": ("ui_markup", "src/ui_markup.zig", "tests/ui_frontends_tests.zig",
+                  ["ui_core"], ["ui_core"]),
+              "remote": ("remote", "src/remote.zig", "tests/remote_tests.zig",
+                  ["engine", "dev_tools", "picking", "log"], ["engine", "window", "graphics", "ui_core", "dev_tools", "picking", "log"]),
+              "scripting-python": ("scripting_python", "src/scripting_python.zig", "tests/scripting_python_tests.zig",
+                  ["engine", "scripting_host"], ["engine", "scripting_host"]),
+          }
+          build = Path("build.zig")
+          manifest = Path("build.zig.zon")
+          if package in configs:
+              name, root, test, imports, test_imports = configs[package]
+              python = package == "scripting-python"
+              lines = [
+                  'const std = @import("std");', '',
+                  'pub fn build(b: *std.Build) void {',
+                  '    const target = b.standardTargetOptions(.{});',
+                  '    const optimize = b.standardOptimizeOption(.{});',
+                  '    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true });',
+                  f'    const module = b.addModule("{name}", .{{ .root_source_file = b.path("{root}"), .target = target, .optimize = optimize, .link_libc = {str(python).lower()} }});',
+              ]
+              for dep in imports:
+                  lines.append(f'    module.addImport("{dep}", sdk.module("{dep}"));')
+              if python:
+                  lines += [
+                      '    const translate = b.addTranslateC(.{ .root_source_file = b.path("src/pocketpy_bundle.h"), .target = target, .optimize = optimize });',
+                      '    translate.addIncludePath(b.path("third_party/pocketpy"));',
+                      '    const pocketpy_c = translate.createModule();',
+                      '    pocketpy_c.addIncludePath(b.path("third_party/pocketpy"));',
+                      '    pocketpy_c.addCSourceFile(.{ .file = b.path("third_party/pocketpy/pocketpy.c"), .flags = &.{ "-std=c11", "-DPK_ENABLE_OS=0" } });',
+                      '    if (target.result.os.tag == .windows) pocketpy_c.linkSystemLibrary("ws2_32", .{});',
+                      '    module.addImport("pocketpy_c", pocketpy_c);',
+                  ]
+              lines += [
+                  f'    const test_mod = b.createModule(.{{ .root_source_file = b.path("{test}"), .target = target, .optimize = optimize, .link_libc = {str(python).lower()} }});',
+                  f'    test_mod.addImport("{name}", module);',
+              ]
+              for dep in test_imports:
+                  lines.append(f'    test_mod.addImport("{dep}", sdk.module("{dep}"));')
+              lines += [
+                  '    const unit_tests = b.addTest(.{ .root_module = test_mod });',
+                  '    const test_step = b.step("test", "Run package tests");',
+                  '    test_step.dependOn(&b.addRunArtifact(unit_tests).step);',
+                  '}', '',
+              ]
+              build.write_text("\n".join(lines))
+              with tempfile.TemporaryDirectory() as temp:
+                  root_dir = Path(temp) / name
+                  root_dir.mkdir()
+                  subprocess.run(["zig", "init"], cwd=root_dir, check=True)
+                  generated = (root_dir / "build.zig.zon").read_text()
+                  fingerprint = re.search(r"\.fingerprint\s*=\s*(0x[0-9a-fA-F]+)", generated).group(1)
+                  generated_name = re.search(r"\.name\s*=\s*\.(\w+)", generated).group(1)
+                  if generated_name != name:
+                      raise SystemExit(f"Unexpected generated package name: {generated_name}")
+              paths = ["build.zig", "build.zig.zon", "src", "tests", "README.md", "LICENSE"]
+              if python:
+                  paths += ["third_party", "typings"]
+              path_list = ", ".join(f'"{p}"' for p in paths)
+              manifest.write_text(
+                  f'.{{\n    .name = .{name},\n    .version = "0.1.0",\n    .fingerprint = {fingerprint},\n'
+                  '    .minimum_zig_version = "0.17.1",\n    .dependencies = .{},\n'
+                  f'    .paths = .{{ {path_list} }},\n}}\n'
+              )
+          elif package in {"physics-jolt", "navigation"}:
+              source = build.read_text()
+              before = 'b.dependency("zengy", .{ .target = target, .optimize = optimize })'
+              if before not in source:
+                  raise SystemExit("SDK build declaration changed")
+              build.write_text(source.replace(before, 'b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true })'))
+              source = manifest.read_text()
+              source, count = re.subn(r'(?m)^        \.zengy\s*=\s*\.\{\s*\.path\s*=\s*"\.\./\.\.(?:/\.\.)?"\s*,?\s*\},\n', "", source)
+              if count != 1:
+                  raise SystemExit("Expected exactly one monorepo SDK dependency")
+              source = source.replace('        "README.md",', '        "README.md",\n        "LICENSE",')
+              manifest.write_text(source)
+          else:
+              raise SystemExit("Unexpected package repository")
+          PY
+          zig fetch --save=zengy "https://github.com/fhorray/zengy/archive/$SDK_COMMIT.tar.gz"
+          zig fmt build.zig build.zig.zon
+          git diff --check
+      - name: Commit standalone package build on migration branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add build.zig build.zig.zon
+          git commit -m "build: add standalone SDK dependency and package test target"
+          git push origin HEAD:refs/heads/refac/package-extraction
+      - name: Test standalone package
+        run: zig build test -Doptimize=ReleaseSafe --summary all
