@@ -1,0 +1,77 @@
+name: Separate package source and standalone build modes
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/refac/package-extraction'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Make source-only mode independent of the SDK build
+        shell: bash
+        env:
+          PACKAGE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+
+          package = os.environ["PACKAGE_REPOSITORY"].split("/")[-1]
+          build = Path("build.zig")
+          manifest = Path("build.zig.zon")
+          source = build.read_text()
+          anchor = "pub fn build(b: *std.Build) void {"
+          assert source.count(anchor) == 1
+          source = source.replace(anchor, anchor + '\n    if (b.option(bool, "source-only", "Expose source files without resolving SDK dependencies") orelse false) return;')
+          source, count = re.subn(r'b\.dependency\("zengy", (\.\{[^\n]*\})\);', r'b.lazyDependency("zengy", \1) orelse return;', source)
+          assert count == 1
+          zon = manifest.read_text()
+          zon, count = re.subn(r'(\.zengy = \.\{[^}]*?\.hash = "[^"]+",\n)', r'\1            .lazy = true,\n', zon)
+          assert count == 1
+          if package in {"physics-jolt", "navigation"}:
+              anchor = next(l for l in source.splitlines() if 'b.lazyDependency("zengy"' in l)
+              source = source.replace(anchor, anchor + '\n    const character = b.lazyDependency("character", .{ .target = target, .optimize = optimize }) orelse return;')
+              source = source.replace('zengy.module("character")', 'character.module("character")').replace('sdk.module("character")', 'character.module("character")')
+          if package == "physics-jolt":
+              source = source.replace('b.dependency("jolt", .{});', 'b.lazyDependency("jolt", .{}) orelse return;')
+              zon, count = re.subn(r'(\.jolt = \.\{[^}]*?\.hash = "[^"]+",\n)', r'\1            .lazy = true,\n', zon)
+              assert count == 1
+          build.write_text(source)
+          manifest.write_text(zon)
+          PY
+          case "$PACKAGE_REPOSITORY" in
+            zengyengine/navigation|zengyengine/physics-jolt)
+              zig fetch --save=character "https://github.com/zengyengine/character/archive/cacc6a0457d58c0ff736f6a11a436b68bb014171.tar.gz"
+              python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("build.zig.zon")
+          data, count = re.subn(r'(\.character = \.\{[^}]*?\.hash = "[^"]+",\n)', r'\1            .lazy = true,\n', p.read_text())
+          assert count == 1
+          p.write_text(data)
+          PY
+              ;;
+          esac
+          zig fmt build.zig build.zig.zon
+          git diff --check
+      - name: Commit source-only composition support
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add build.zig build.zig.zon
+          git commit -m "build: separate source-only integration and standalone SDK build"
+          git push origin HEAD:refs/heads/refac/package-extraction
+      - name: Verify source-only configuration
+        run: zig build -Dsource-only=true
+      - name: Test standalone package
+        run: zig build test -Doptimize=ReleaseSafe --summary all
